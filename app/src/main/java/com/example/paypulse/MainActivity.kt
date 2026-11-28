@@ -1,13 +1,26 @@
 package com.example.paypulse
 
+import android.Manifest
 import android.content.Context
+import android.content.ContextWrapper
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.camera.core.Camera
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.ExperimentalGetImage
+import androidx.camera.core.ImageAnalysis
+import androidx.camera.core.ImageProxy
+import androidx.camera.core.Preview
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.view.PreviewView
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -40,6 +53,14 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.LifecycleOwner
+import com.google.mlkit.vision.barcode.BarcodeScanner
+import com.google.mlkit.vision.barcode.BarcodeScannerOptions
+import com.google.mlkit.vision.barcode.BarcodeScanning
+import com.google.mlkit.vision.barcode.common.Barcode
+import com.google.mlkit.vision.common.InputImage
 import kotlinx.coroutines.delay
 import org.json.JSONArray
 import org.json.JSONObject
@@ -47,6 +68,8 @@ import java.time.LocalDate
 import java.time.LocalTime
 import java.time.YearMonth
 import java.util.Locale
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 data class SpendItem(
     val id: Long,
@@ -76,6 +99,15 @@ private const val PREFS_NAME = "paypulse_prefs"
 private const val KEY_SPENDS = "spends_json"
 private const val KEY_BANK_NAME = "bank_name"
 private const val KEY_BANK_BAL = "bank_balance"
+
+private fun Context.findLifecycleOwner(): LifecycleOwner? {
+    var ctx = this
+    while (ctx is ContextWrapper) {
+        if (ctx is LifecycleOwner) return ctx
+        ctx = ctx.baseContext
+    }
+    return ctx as? LifecycleOwner
+}
 
 private fun now24h(): String {
     val t = LocalTime.now()
@@ -213,6 +245,30 @@ private fun buildMonthlyReportText(month: YearMonth, items: List<SpendItem>): St
     }.trim()
 }
 
+@androidx.annotation.OptIn(ExperimentalGetImage::class)
+private fun processImageProxy(
+    scanner: BarcodeScanner,
+    imageProxy: ImageProxy,
+    onQrDetected: (String) -> Unit
+) {
+    val mediaImage = imageProxy.image
+    if (mediaImage != null) {
+        val inputImage = InputImage.fromMediaImage(mediaImage, imageProxy.imageInfo.rotationDegrees)
+        scanner.process(inputImage)
+            .addOnSuccessListener { barcodes ->
+                val raw = barcodes.firstOrNull { !it.rawValue.isNullOrBlank() }?.rawValue
+                if (raw != null) {
+                    onQrDetected(raw)
+                }
+            }
+            .addOnCompleteListener {
+                imageProxy.close()
+            }
+    } else {
+        imageProxy.close()
+    }
+}
+
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -232,6 +288,19 @@ private fun PayPulseApp() {
     var bankBalance by remember { mutableStateOf(loadBankBalance(context)) }
     var clock by remember { mutableStateOf(now24h()) }
     var scannedQr by remember { mutableStateOf("") }
+    var scannedAmount by remember { mutableStateOf("") }
+    var scannedNote by remember { mutableStateOf("") }
+    var showScanner by remember { mutableStateOf(false) }
+
+    val cameraPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            showScanner = true
+        } else {
+            Toast.makeText(context, "Camera permission required to scan QR", Toast.LENGTH_SHORT).show()
+        }
+    }
 
     LaunchedEffect(Unit) {
         while (true) {
@@ -327,6 +396,21 @@ private fun PayPulseApp() {
                         },
                         scannedQr = scannedQr,
                         onQrChange = { scannedQr = it },
+                        amountInput = scannedAmount,
+                        onAmountChange = { scannedAmount = it },
+                        noteInput = scannedNote,
+                        onNoteChange = { scannedNote = it },
+                        onOpenScanner = {
+                            val hasPermission = ContextCompat.checkSelfPermission(
+                                context,
+                                Manifest.permission.CAMERA
+                            ) == PackageManager.PERMISSION_GRANTED
+                            if (hasPermission) {
+                                showScanner = true
+                            } else {
+                                cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+                            }
+                        },
                         nowTime24 = clock,
                         todayDate = todayIso(),
                         glassCard = glassCard,
@@ -416,6 +500,190 @@ private fun PayPulseApp() {
                 }
             }
         }
+
+        if (showScanner) {
+            QrScannerOverlay(
+                accent = accentCyan,
+                rimBorder = rimBorder,
+                onQrScanned = { rawQr ->
+                    scannedQr = rawQr
+                    runCatching {
+                        val uri = Uri.parse(rawQr)
+                        val payeeName = uri.getQueryParameter("pn")?.trim().orEmpty()
+                        val amountParam = uri.getQueryParameter("am")?.trim().orEmpty()
+                        if (payeeName.isNotEmpty() && scannedNote.isBlank()) {
+                            scannedNote = payeeName
+                        }
+                        if (amountParam.isNotEmpty() && scannedAmount.isBlank()) {
+                            scannedAmount = amountParam
+                        }
+                    }
+                    showScanner = false
+                    Toast.makeText(context, "QR Scanned", Toast.LENGTH_SHORT).show()
+                },
+                onClose = { showScanner = false }
+            )
+        }
+    }
+}
+
+@Composable
+private fun QrScannerOverlay(
+    accent: Color,
+    rimBorder: Color,
+    onQrScanned: (String) -> Unit,
+    onClose: () -> Unit
+) {
+    val context = LocalContext.current
+    val lifecycleOwner = remember(context) { context.findLifecycleOwner() }
+    val detected = remember { AtomicBoolean(false) }
+    val cameraExecutor = remember { Executors.newSingleThreadExecutor() }
+    val scanner = remember {
+        val options = BarcodeScannerOptions.Builder()
+            .setBarcodeFormats(Barcode.FORMAT_QR_CODE)
+            .build()
+        BarcodeScanning.getClient(options)
+    }
+    var cameraRef by remember { mutableStateOf<Camera?>(null) }
+    var providerRef by remember { mutableStateOf<ProcessCameraProvider?>(null) }
+    var torchOn by remember { mutableStateOf(false) }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            runCatching { providerRef?.unbindAll() }
+            runCatching { scanner.close() }
+            runCatching { cameraExecutor.shutdown() }
+        }
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black)
+    ) {
+        AndroidView(
+            modifier = Modifier.fillMaxSize(),
+            factory = { ctx ->
+                val previewView = PreviewView(ctx).apply {
+                    scaleType = PreviewView.ScaleType.FILL_CENTER
+                }
+                val cameraProviderFuture = ProcessCameraProvider.getInstance(ctx)
+                cameraProviderFuture.addListener({
+                    runCatching {
+                        val cameraProvider = cameraProviderFuture.get()
+                        providerRef = cameraProvider
+
+                        val preview = Preview.Builder().build().also {
+                            it.setSurfaceProvider(previewView.surfaceProvider)
+                        }
+
+                        val analysis = ImageAnalysis.Builder()
+                            .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                            .build()
+                            .also { imageAnalysis ->
+                                imageAnalysis.setAnalyzer(cameraExecutor) { imageProxy ->
+                                    if (detected.get()) {
+                                        imageProxy.close()
+                                    } else {
+                                        processImageProxy(scanner, imageProxy) { raw ->
+                                            if (detected.compareAndSet(false, true)) {
+                                                ContextCompat.getMainExecutor(ctx).execute {
+                                                    onQrScanned(raw)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                        cameraProvider.unbindAll()
+                        if (lifecycleOwner != null) {
+                            cameraRef = cameraProvider.bindToLifecycle(
+                                lifecycleOwner,
+                                CameraSelector.DEFAULT_BACK_CAMERA,
+                                preview,
+                                analysis
+                            )
+                        }
+                    }.onFailure {
+                        ContextCompat.getMainExecutor(ctx).execute {
+                            Toast.makeText(ctx, "Camera error: ${it.message}", Toast.LENGTH_SHORT).show()
+                            onClose()
+                        }
+                    }
+                }, ContextCompat.getMainExecutor(ctx))
+                previewView
+            }
+        )
+
+        Box(
+            modifier = Modifier
+                .align(Alignment.Center)
+                .size(250.dp)
+                .border(2.dp, accent, RoundedCornerShape(24.dp))
+        )
+
+        Row(
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .statusBarsPadding()
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 14.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .background(Color(0xCC0E1320))
+                    .border(1.dp, rimBorder, CircleShape)
+                    .clickable {
+                        torchOn = !torchOn
+                        cameraRef?.cameraControl?.enableTorch(torchOn)
+                    }
+                    .padding(horizontal = 14.dp, vertical = 8.dp)
+            ) {
+                Text(
+                    text = if (torchOn) "FLASH ON" else "FLASH OFF",
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 11.sp,
+                    color = if (torchOn) accent else Color.White
+                )
+            }
+
+            Box(
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .background(Color(0xCC0E1320))
+                    .border(1.dp, rimBorder, CircleShape)
+                    .clickable { onClose() }
+                    .padding(horizontal = 14.dp, vertical = 8.dp)
+            ) {
+                Text(
+                    text = "CLOSE",
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 11.sp,
+                    color = Color(0xFFF87171)
+                )
+            }
+        }
+
+        Text(
+            text = "ALIGN UPI QR CODE INSIDE FRAME",
+            fontFamily = FontFamily.Monospace,
+            fontWeight = FontWeight.Bold,
+            fontSize = 11.sp,
+            color = Color.White,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .navigationBarsPadding()
+                .padding(bottom = 36.dp)
+                .clip(CircleShape)
+                .background(Color(0xCC0E1320))
+                .padding(horizontal = 16.dp, vertical = 8.dp)
+        )
     }
 }
 
@@ -427,6 +695,11 @@ private fun PayScreen(
     onSaveBank: (String, Double) -> Unit,
     scannedQr: String,
     onQrChange: (String) -> Unit,
+    amountInput: String,
+    onAmountChange: (String) -> Unit,
+    noteInput: String,
+    onNoteChange: (String) -> Unit,
+    onOpenScanner: () -> Unit,
     nowTime24: String,
     todayDate: String,
     glassCard: Color,
@@ -441,8 +714,6 @@ private fun PayScreen(
     var bankNameInput by remember(bankName) { mutableStateOf(bankName) }
     var bankBalInput by remember(bankBalance) { mutableStateOf(if (bankBalance == 0.0) "" else bankBalance.toString()) }
 
-    var amountInput by remember { mutableStateOf("") }
-    var noteInput by remember { mutableStateOf("") }
     var category by remember { mutableStateOf("OTHER") }
     var manualCat by remember { mutableStateOf(false) }
 
@@ -575,13 +846,45 @@ private fun PayScreen(
                 .padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Text(
-                text = "1. QR URI / SCANNER",
-                fontFamily = FontFamily.Monospace,
-                fontWeight = FontWeight.Bold,
-                fontSize = 10.5.sp,
-                color = textMuted
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "1. QR URI / SCANNER",
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 10.5.sp,
+                    color = textMuted
+                )
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(accent)
+                        .clickable { onOpenScanner() }
+                        .padding(horizontal = 12.dp, vertical = 6.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.QrCodeScanner,
+                            contentDescription = "Scan QR",
+                            tint = Color(0xFF041018),
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Text(
+                            text = "SCAN QR",
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.ExtraBold,
+                            fontSize = 10.5.sp,
+                            color = Color(0xFF041018)
+                        )
+                    }
+                }
+            }
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -627,7 +930,7 @@ private fun PayScreen(
             ) {
                 BasicTextField(
                     value = amountInput,
-                    onValueChange = { amountInput = it },
+                    onValueChange = onAmountChange,
                     singleLine = true,
                     textStyle = TextStyle(color = textMain, fontSize = 16.sp, fontFamily = FontFamily.Monospace),
                     cursorBrush = SolidColor(accent),
@@ -644,7 +947,7 @@ private fun PayScreen(
             ) {
                 BasicTextField(
                     value = noteInput,
-                    onValueChange = { noteInput = it },
+                    onValueChange = onNoteChange,
                     singleLine = true,
                     textStyle = TextStyle(color = textMain, fontSize = 14.sp),
                     cursorBrush = SolidColor(accent),
@@ -718,8 +1021,8 @@ private fun PayScreen(
                                 )
                                 onAutoRecord(item)
                                 launchUpiApp(context, scannedQr, amountInput, ch)
-                                amountInput = ""
-                                noteInput = ""
+                                onAmountChange("")
+                                onNoteChange("")
                                 manualCat = false
                             }
                             .padding(horizontal = 14.dp, vertical = 10.dp)
